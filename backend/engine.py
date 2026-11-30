@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import percentileofscore
 
-def taste_profile(track_ids, data):
+def taste_profile(track_ids, data, selected_tracks=None):
     """
     Computes a comprehensive listener taste diagnostic from a list of Spotify track IDs.
 
@@ -16,13 +16,14 @@ def taste_profile(track_ids, data):
 
     Parameters:
       track_ids (list[str]): List of unique Spotify track IDs.
-      data (pd.DataFrame): Modeled dataset loaded in RAM with features, clusters & PCA coordinates.
+      data (pd.DataFrame): Reference modeled dataset loaded in RAM for percentiles, recommendations & PCA map.
+      selected_tracks (pd.DataFrame | None): Optional pre-scored tracks (e.g. from live ReccoBeats API in v2).
 
     Returns:
       dict: Structured taste diagnostic matching the TasteProfileResponse schema.
     """
     
-    selected = data[data['track_id'].isin(track_ids)]
+    selected = selected_tracks if (selected_tracks is not None and not selected_tracks.empty) else data[data['track_id'].isin(track_ids)]
     if selected.empty:
         raise ValueError("No valid track IDs found")
 

@@ -32,8 +32,9 @@ from backend.schemas import (
     TasteProfileResponse,
 )
 
-# Pure ML inference math (zero web code)
+# Pure ML inference math (zero web code) and v2 live ReccoBeats client
 from backend.engine import taste_profile
+from backend.reccobeats import search_tracks_live, resolve_tracks_live
 
 
 # ==============================================================================
@@ -221,7 +222,8 @@ def health_check():
     """Confirms the API server and ML models are loaded in RAM and healthy."""
     return {
         "status": "healthy",
-        "loaded_tracks": len(artifacts.get("data", [])), # checks how many tracks are currently loaded in RAM
+        "version": "2.0.0-reccobeats",
+        "loaded_tracks": len(artifacts.get("data", [])), # checks how many reference tracks are loaded in RAM
         "models_ready": "kmeans" in artifacts, # returns True if the trained KMeans model is ready in RAM 
     }
 
@@ -247,7 +249,7 @@ def health_check():
 # response_model indicates what shape the returned data must have - should be a list with the TrackSearchResult format (output contract from schemas)
 # tags groups related endpoints into groups - e.g. tags=["Search"] puts /api/search in a "Search" folder 
 # summary is the title displayed next to the URL in the /docs page 
-@app.get("/api/search", response_model=list[TrackSearchResult], tags=["Search"], summary="Search tracks by title or artist",)
+@app.get("/api/search", response_model=list[TrackSearchResult], tags=["Search"], summary="Search tracks live via ReccoBeats API (with local fallback)")
 def search_tracks(
     response: Response,
     # Query(...) indicates to read the value from the URL's query string (the "?q=queen&limit=30" part, as key=value pairs) and validates it against the rules (min_length, ge/le).
@@ -255,20 +257,27 @@ def search_tracks(
     limit: int = Query(30, ge=1, le=100, description="Max number of results to return"),
 ):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    """
-    Lightning-fast autocomplete search against our 128k in-memory dataset.
-    Uses tiered relevance ranking:
-      Tier 1: Exact whole-title match
-      Tier 2: Exact artist match or combined "title artist" / "artist title" match
-      Tier 3: Title prefix or whole-word boundary match in title
-      Tier 4: Artist prefix or whole-word boundary match in artist
-      Tier 5: General substring match across title or artist
-    Deduplicates strictly by normalized (track_name, artists) pair, keeping highest popularity.
-    """
+    keyword = q.strip()
+    if not keyword:
+        return []
+
+    # v2 Primary: Live ReccoBeats API search + on-the-fly ML persona scoring
+    try:
+        live_results = search_tracks_live(keyword, limit, artifacts)
+        if live_results:
+            return live_results
+    except Exception:
+        pass
+
+    # Fallback: Local 128k reference catalog (for niche tracks absent from ReccoBeats)
+    return _search_local_catalog(keyword.lower(), limit)
+
+
+def _search_local_catalog(keyword: str, limit: int) -> list[dict]:
+    """Fallback autocomplete search against the in-memory reference catalog."""
     import numpy as np
 
     data = artifacts["data"]
-    keyword = q.strip().lower()
     if not keyword:
         return []
 
@@ -354,15 +363,15 @@ def get_taste_profile(request: TasteProfileRequest, background_tasks: Background
     data = artifacts["data"]
     track_ids = request.track_ids # pulls the list of ids passed from the input object (check schemas.py for the object's structure)
 
-    # Defensive check: ensure at least one requested track exists in our dataset
-    selected = data[data["track_id"].isin(track_ids)]
-    if selected.empty: # raise error if there are no matches (defensive check)
-        raise HTTPException(status_code=404, detail="None of the provided track IDs were found in the dataset.")
+    # v2: Resolve selected tracks from ReccoBeats cache / live batch API (with local fallback)
+    selected_df = resolve_tracks_live(track_ids, artifacts)
+    if selected_df.empty: # raise error if there are no matches (defensive check)
+        raise HTTPException(status_code=404, detail="None of the provided track IDs were found in ReccoBeats or the reference catalog.")
 
     # Delegate the pure mathematical computation to backend/engine.py
-    # engine.py is imported which contains the KMeans Algorithm function required which is called upon and its output is returned
+    # engine.py computes taste diagnostics against the reference population using the live-scored tracks
     try:
-        profile = taste_profile(track_ids, data)
+        profile = taste_profile(track_ids, data, selected_tracks=selected_df)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
