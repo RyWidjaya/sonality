@@ -237,7 +237,7 @@ jupyter notebook notebooks/01_cleaning.ipynb
 * **Model Serialization:** Joblib
 * **Backend API:** FastAPI, Uvicorn, Pydantic, HTTPX
 * **Frontend:** Vanilla ES6+, CSS Container Queries, HTML5 Canvas 2D Visualizers, `html-to-image`
-* **Audio Integration:** Apple Music / iTunes Search API
+* **Audio Integration:** ReccoBeats API (Live Audio Features), Apple Music / iTunes Search API (30s Previews)
 * **Cloud & Containerization:** Docker, Google Cloud Run, Cloudflare
 
 ---
