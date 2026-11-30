@@ -39,6 +39,23 @@ By evaluating continuous acoustic audio features across **127,900+ curated track
 
 ---
 
+## 🔄 Architecture Versions: `v1` (Curated CSV) vs. `v2` (Live ReccoBeats API)
+
+Sonality is maintained across two Git branches representing two distinct ML serving paradigms:
+
+| Capability | **`v1` Branch (Offline Batch / Curated CSV — *This Branch*)** | **`v2` Branch (Live ReccoBeats API — *Live in Prod*)** |
+| :--- | :--- | :--- |
+| **Track Search (`/api/search`)** | In-memory tiered regex & substring search over `spotify_tracks_modeled.csv` (127,900 curated tracks). | Live queries to **ReccoBeats API** (`/v1/track/search`) with automatic fallback to the local catalog for niche B-sides. |
+| **Audio Feature Source** | Pre-computed & curated in `03_data_augmentation.ipynb` and stored statically in the original CSV. | Batch-fetched in real time via `GET /v1/audio-features?ids=...` (9 raw acoustic traits). |
+| **ML Inference Mode** | **Offline Batch:** Clusters, scaled traits, and 2D PCA coordinates pre-calculated once during training (`04_ml_pipeline.ipynb`). | **Online Inference (`backend/reccobeats.py`):** Raw API features are transformed at request time through the frozen `PowerTransformer` $\rightarrow$ `1D PCA` $\rightarrow$ `KMeans` $\rightarrow$ `2D PCA` pipeline (zero train–serve skew). |
+| **Role of `spotify_tracks_modeled.csv`** | Primary database for all track lookups, stats, and recommendations. | **Reference Manifold Only:** Provides the 127,900-track empirical distribution for `percentileofscore()`, 7D nearest-neighbor recommendations, 3,500-point Sound Map background, and niche-track fallback. |
+| **Latency & Caching** | `< 5 ms` pure RAM lookups; zero external API dependency. | Batch-fetched in chunks of 40 and cached in `reccobeats_cache` so `/api/taste-profile` answers in `< 5 ms`. |
+
+### How `v2` Prevents Train–Serve Skew
+When `v2` scores a newly searched song from ReccoBeats, it **never** fits a new scaler on the user's small playlist. Instead, `score_audio_features()` applies the exact serialized training transformers (`power_transformer.joblib`, `pca_intensity.joblib`, `kmeans_model.joblib`, `pca_2d.joblib`) in strict `feature_names_in_` order—ensuring live ReccoBeats tracks sit in the exact same 7D standardized space as the 127,900 reference tracks.
+
+---
+
 ## 📌 Why This Project?
 
 Most music recommendation projects build supervised classifiers to predict existing `track_genre` labels. That is simply classification wearing a clustering costume.
@@ -180,6 +197,10 @@ If you want to run the project locally on your machine:
 ```bash
 git clone https://github.com/RyWidjaya/sonality.git
 cd sonality
+
+# Choose version: v1 (offline curated CSV, this branch) or v2 (live ReccoBeats API)
+git checkout v1   # or: git checkout v2
+
 python -m venv venv
 
 # Windows:
@@ -215,7 +236,7 @@ jupyter notebook notebooks/01_cleaning.ipynb
 * **Model Serialization:** Joblib
 * **Backend API:** FastAPI, Uvicorn, Pydantic, HTTPX
 * **Frontend:** Vanilla ES6+, CSS Container Queries, HTML5 Canvas 2D Visualizers, `html-to-image`
-* **Audio Integration:** Apple Music / iTunes Search API
+* **Audio Integration:** Apple Music / iTunes Search API (30s Previews); ReccoBeats API (Live Audio Features on `v2`)
 * **Cloud & Containerization:** Docker, Google Cloud Run, Cloudflare
 
 ---
