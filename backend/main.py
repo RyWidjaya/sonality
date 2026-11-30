@@ -261,16 +261,31 @@ def search_tracks(
     if not keyword:
         return []
 
-    # v2 Primary: Live ReccoBeats API search + on-the-fly ML persona scoring
+    from backend.reccobeats import _relevance_tier
+
+    # v2 Primary: Live ReccoBeats API search + local 128k catalog merge
+    live_results: list[dict] = []
     try:
         live_results = search_tracks_live(keyword, limit, artifacts)
-        if live_results:
-            return live_results
     except Exception:
         pass
 
-    # Fallback: Local 128k reference catalog (for niche tracks absent from ReccoBeats)
-    return _search_local_catalog(keyword.lower(), limit)
+    local_results = _search_local_catalog(keyword.lower(), limit)
+    if not live_results:
+        return local_results
+
+    kw_lower = keyword.lower()
+    merged: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in [*live_results, *local_results]:
+        key = f"{item['track_name'].strip().lower()}:::{item['artists'].strip().lower()}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged.append(item)
+
+    merged.sort(key=lambda r: _relevance_tier(r["track_name"], r["artists"], kw_lower))
+    return merged[:limit]
 
 
 def _search_local_catalog(keyword: str, limit: int) -> list[dict]:

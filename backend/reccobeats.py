@@ -7,6 +7,7 @@ pipeline (PowerTransformer -> 1D PCA Intensity -> KMeans -> 2D PCA).
 """
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import pandas as pd
 
@@ -117,28 +118,148 @@ def _fetch_audio_features_batch(rb_ids: list[str], timeout: float = 5.0) -> dict
     return features_by_id
 
 
-def search_tracks_live(query: str, limit: int, artifacts: dict) -> list[dict]:
-    """
-    Search ReccoBeats live, batch-fetch audio features, score personas on-the-fly,
-    and cache scored rows for instant /api/taste-profile inference.
-    """
+_NOISE_PATTERNS = (
+    "karaoke", "8-bit", "8 bit", "emulation", "lullaby",
+    "ringtone", "tribute to", "made famous by", "cover -",
+    "originally performed by",
+)
+
+
+def _is_noise_track(track_name: str, artists: str, query_lower: str) -> bool:
+    """Flag karaoke/cover/8-bit spam unless the user explicitly searched for it."""
+    combined = f"{track_name} {artists}".lower()
+    return any(pat in combined and pat not in query_lower for pat in _NOISE_PATTERNS)
+
+
+def _fetch_track_search(query: str, size: int = 50, timeout: float = 5.0) -> list[dict]:
     resp = _session.get(
         f"{RECCOBEATS_BASE}/track/search",
-        params={"searchText": query.strip(), "size": min(max(limit, 1), 50)},
-        timeout=5.0,
+        params={"searchText": query, "size": size},
+        timeout=timeout,
     )
-    resp.raise_for_status()
-    items = resp.json().get("content", [])
+    if resp.status_code != 200:
+        return []
+    return resp.json().get("content", [])
+
+
+def _fetch_artist_tracks(query: str, timeout: float = 5.0) -> list[dict]:
+    """Find matching artists on ReccoBeats and return their tracks."""
+    resp = _session.get(
+        f"{RECCOBEATS_BASE}/artist/search",
+        params={"searchText": query, "size": 10},
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        return []
+    artists = resp.json().get("content", [])
+    if not artists:
+        return []
+
+    ql = query.strip().lower()
+    # Prefer exact artist name matches; otherwise take top 2 prefix/substring matches
+    exact = [a for a in artists if (a.get("name") or "").strip().lower() == ql]
+    chosen = exact[:2] if exact else artists[:2]
+
+    tracks: list[dict] = []
+    with ThreadPoolExecutor(max_workers=len(chosen)) as pool:
+        futs = [
+            pool.submit(
+                _session.get,
+                f"{RECCOBEATS_BASE}/artist/{a['id']}/track",
+                params={"size": 50},
+                timeout=timeout,
+            )
+            for a in chosen
+            if a.get("id")
+        ]
+        for fut in futs:
+            try:
+                r = fut.result()
+                if r.status_code == 200:
+                    tracks.extend(r.json().get("content", []))
+            except Exception:
+                pass
+    return tracks
+
+
+def _relevance_tier(track_name: str, artists: str, query_lower: str) -> int:
+    """
+    Lower tier = better match:
+      1: Exact title match, or all query tokens match across title + artists
+      2: Exact artist match (e.g. "babymonster" -> "BABYMONSTER")
+      3: Title or artist starts with / whole-word matches query
+      4: Substring fallback
+    +10 penalty for karaoke/cover/8-bit noise.
+    """
+    tl = track_name.strip().lower()
+    al = artists.strip().lower()
+    artist_parts = [a.strip() for a in al.split(",")]
+    noise_penalty = 10 if _is_noise_track(tl, al, query_lower) else 0
+
+    words = [w for w in query_lower.split() if w]
+    if tl == query_lower:
+        return 1 + noise_penalty
+    if len(words) >= 2 and all(w in tl or w in al for w in words):
+        # Reward queries like "dash nmixx" where both title and artist are matched
+        has_title = any(w in tl for w in words)
+        has_artist = any(w in al for w in words)
+        if has_title and has_artist:
+            return 1 + noise_penalty
+    if query_lower in artist_parts or al == query_lower:
+        return 2 + noise_penalty
+
+    word_pat = r"\b" + re.escape(query_lower) + r"\b"
+    if tl.startswith(query_lower) or al.startswith(query_lower) or re.search(word_pat, tl) or re.search(word_pat, al):
+        return 3 + noise_penalty
+    return 4 + noise_penalty
+
+
+def search_tracks_live(query: str, limit: int, artifacts: dict) -> list[dict]:
+    """
+    Search ReccoBeats live across both track titles and artist discographies,
+    batch-fetch audio features, score personas on-the-fly, and cache scored rows.
+    """
+    q = query.strip()
+    kw = q.lower()
+    words = [w for w in q.split() if w]
+
+    # Query track search + artist search concurrently; for multi-word queries like
+    # "dash nmixx", also probe first/last token as artist/track candidates.
+    items: list[dict] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(_fetch_track_search, q, 50),
+            pool.submit(_fetch_artist_tracks, q),
+        ]
+        if len(words) >= 2:
+            futs.append(pool.submit(_fetch_artist_tracks, words[-1]))
+            futs.append(pool.submit(_fetch_artist_tracks, words[0]))
+            futs.append(pool.submit(_fetch_track_search, words[0], 50))
+        for fut in futs:
+            try:
+                items.extend(fut.result())
+            except Exception:
+                pass
+
     if not items:
         return []
 
     parsed = [_parse_track_meta(item) for item in items]
-    rb_ids = [p["_rb_id"] for p in parsed if p["_rb_id"]]
+    # Deduplicate before fetching audio features to minimize API batch calls
+    unique_parsed: list[dict] = []
+    seen_ids: set[str] = set()
+    for meta in parsed:
+        key = meta["_rb_id"] or meta["track_id"]
+        if key and key not in seen_ids:
+            seen_ids.add(key)
+            unique_parsed.append(meta)
+
+    rb_ids = [p["_rb_id"] for p in unique_parsed if p["_rb_id"]]
     feats_map = _fetch_audio_features_batch(rb_ids)
 
     rows = []
     seen_keys = set()
-    for meta in parsed:
+    for meta in unique_parsed:
         feat = feats_map.get(meta["_rb_id"]) or feats_map.get(meta["track_id"])
         if not feat:
             continue
@@ -161,10 +282,11 @@ def search_tracks_live(query: str, limit: int, artifacts: dict) -> list[dict]:
     for rec in scored.to_dict(orient="records"):
         cache[rec["track_id"]] = rec
 
-    # Rank exact title matches first, then popularity descending
-    kw = query.strip().lower()
-    scored["_exact"] = (scored["track_name"].str.lower().str.strip() == kw).astype(int)
-    scored = scored.sort_values(by=["_exact", "popularity"], ascending=[False, False]).head(limit)
+    scored["_tier"] = [
+        _relevance_tier(str(r["track_name"]), str(r["artists"]), kw)
+        for _, r in scored.iterrows()
+    ]
+    scored = scored.sort_values(by=["_tier", "popularity"], ascending=[True, False]).head(limit)
 
     search_cols = ["track_id", "track_name", "artists", "album_name", "track_genre", "persona"]
     return scored[search_cols].to_dict(orient="records")
